@@ -31,7 +31,7 @@ def fitted_model(demo_data):
         Y=demo_data["Y"][:N, :N_neurons],
         Xb=demo_data["Xb"][:N],
         time=demo_data["time"][:N],
-        n_iterations=1,
+        max_iterations=1,
     )
     return model
 
@@ -173,7 +173,7 @@ class TestPlotReceptiveFields:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=1,
+            max_iterations=1,
         )
         res = model.results_
         assert "Ft" not in res, "Ft should not be in results when only Xt is provided"

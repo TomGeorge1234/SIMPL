@@ -30,7 +30,7 @@ class TestSIMPLInit:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=0,
+            max_iterations=0,
         )
         assert model.speed_prior is None
         assert model.speed_prior_effective_ >= model.kalman_off_speed_prior_
@@ -43,7 +43,7 @@ class TestSIMPLInit:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=None,
-            n_iterations=0,
+            max_iterations=0,
         )
 
         assert model.is_temporal_ is False
@@ -63,7 +63,7 @@ class TestSIMPLInit:
                 Y=demo_data["Y"][:N, :N_neurons],
                 Xb=demo_data["Xb"][:N],
                 time=None,
-                n_iterations=0,
+                max_iterations=0,
             )
 
         assert model.is_temporal_ is False
@@ -78,7 +78,7 @@ class TestSIMPLInit:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=1,
+            max_iterations=1,
         )
 
         mode_l = model.results_["mode_l"].sel(iteration=1)
@@ -95,7 +95,7 @@ class TestSIMPLFit:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=0,
+            max_iterations=0,
         )
         assert result is model
 
@@ -117,7 +117,7 @@ class TestSIMPLFit:
         Xb = demo_data["Xb"][:N]
         time = demo_data["time"][:N]
         model = SIMPL(speckle_block_size_seconds=0.1)
-        model.fit(demo_data["Y"][:N, :5], Xb, time, n_iterations=0)
+        model.fit(demo_data["Y"][:N, :5], Xb, time, max_iterations=0)
 
         assert model.kernel_bandwidth == "auto"
         expected_bandwidth = max(_estimate_kernel_bandwidth(Xb), model.bin_size_)
@@ -144,7 +144,7 @@ class TestSIMPLFit:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=0,
+            max_iterations=0,
         )
         assert model.environment_.bin_size == 0.03
         assert model.bin_size_ == 0.03
@@ -153,7 +153,7 @@ class TestSIMPLFit:
     def test_auto_bin_size_uses_largest_final_environment_span(self):
         Xb = np.column_stack([np.linspace(0.0, 1.0, 200), np.linspace(0.2, 0.7, 200)])
         model = SIMPL(speed_prior=None, speckle_block_size_seconds=0.1)
-        model.fit(np.zeros((200, 3)), Xb, np.arange(200) * 0.02, n_iterations=0)
+        model.fit(np.zeros((200, 3)), Xb, np.arange(200) * 0.02, max_iterations=0)
 
         assert model.bin_size == "auto"
         assert model.bin_size_ == pytest.approx(0.04)
@@ -167,7 +167,7 @@ class TestSIMPLFit:
                 Y=np.zeros((100, 5)),
                 Xb=np.zeros((200, 2)),
                 time=np.arange(100) * 0.05,
-                n_iterations=0,
+                max_iterations=0,
             )
 
     def test_fit_validates_time_length(self):
@@ -177,7 +177,7 @@ class TestSIMPLFit:
                 Y=np.zeros((100, 5)),
                 Xb=np.zeros((100, 2)),
                 time=np.arange(50) * 0.05,
-                n_iterations=0,
+                max_iterations=0,
             )
 
     def test_fit_requires_at_least_two_timepoints(self):
@@ -187,7 +187,7 @@ class TestSIMPLFit:
                 Y=np.zeros((1, 5)),
                 Xb=np.zeros((1, 2)),
                 time=np.array([0.0]),
-                n_iterations=0,
+                max_iterations=0,
             )
 
     def test_fit_validates_monotonic_time(self):
@@ -197,7 +197,7 @@ class TestSIMPLFit:
                 Y=np.zeros((4, 5)),
                 Xb=np.zeros((4, 2)),
                 time=np.array([0.0, 0.05, 0.05, 0.10]),
-                n_iterations=0,
+                max_iterations=0,
             )
 
     @pytest.mark.parametrize("val_frac", [0.0, 1.0, -0.1, 1.1])
@@ -208,7 +208,7 @@ class TestSIMPLFit:
                 Y=np.zeros((10, 5)),
                 Xb=np.zeros((10, 2)),
                 time=np.arange(10) * 0.05,
-                n_iterations=0,
+                max_iterations=0,
             )
 
     def test_fit_validates_speckle_block_size_duration(self):
@@ -218,7 +218,7 @@ class TestSIMPLFit:
                 Y=np.zeros((10, 5)),
                 Xb=np.zeros((10, 2)),
                 time=np.arange(10) * 0.05,
-                n_iterations=0,
+                max_iterations=0,
             )
 
 
@@ -231,7 +231,7 @@ class TestSIMPLFitResume:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=2,
+            max_iterations=2,
         )
         iteration_after_first = model.iteration_
 
@@ -239,8 +239,9 @@ class TestSIMPLFitResume:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=3,
+            max_iterations=3,
             resume=True,
+            early_stopping=False,  # a resumed fit with early stopping may stop after 2
         )
         assert model.iteration_ == iteration_after_first + 3
 
@@ -251,7 +252,7 @@ class TestSIMPLFitResume:
                 Y=np.zeros((100, 5)),
                 Xb=np.zeros((100, 2)),
                 time=np.arange(100) * 0.05,
-                n_iterations=1,
+                max_iterations=1,
                 resume=True,
             )
 
@@ -281,7 +282,7 @@ class TestSIMPLTrainImprovesLikelihood:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=3,
+            max_iterations=3,
         )
 
         ll_0 = float(model.loglikelihoods_.logPYXF.sel(iteration=0).values)
@@ -305,7 +306,7 @@ class TestSIMPLWithGroundTruth:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=1,
+            max_iterations=1,
         )
         model.add_baselines(
             Xt=demo_data["Xt"][:N],
@@ -326,7 +327,7 @@ class TestSIMPLWithoutGroundTruth:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=1,
+            max_iterations=1,
         )
         assert "F" in model.results_
         assert "X_R2" not in model.results_
@@ -342,7 +343,7 @@ class TestSIMPLTrialBoundaries:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=0,
+            max_iterations=0,
             trial_boundaries=boundaries,
         )
         assert len(model.trial_slices_) == 2
@@ -369,7 +370,7 @@ class TestSIMPLSaveLoadResults:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=1,
+            max_iterations=1,
         )
 
         assert model.results_.attrs["kernel_bandwidth"] == 0.03
@@ -401,7 +402,7 @@ class TestSIMPLLoad:
         Y, Xb, time = demo_data["Y"][:N, :N_neurons], demo_data["Xb"][:N], demo_data["time"][:N]
 
         model = SIMPL(kernel_bandwidth=0.03, speed_prior=0.2, bin_size=0.05, env_pad=0.0, use_gpu=False)
-        model.fit(Y=Y, Xb=Xb, time=time, n_iterations=2)
+        model.fit(Y=Y, Xb=Xb, time=time, max_iterations=2)
 
         path = str(tmp_path / "results.nc")
         model.save_results(path)
@@ -420,16 +421,19 @@ class TestSIMPLLoad:
         Y, Xb, time = demo_data["Y"][:N, :N_neurons], demo_data["Xb"][:N], demo_data["time"][:N]
 
         model = SIMPL(speed_prior=0.2, use_gpu=False)
-        model.fit(Y=Y, Xb=Xb, time=time, n_iterations=1)
+        model.fit(Y=Y, Xb=Xb, time=time, max_iterations=1)
         path = str(tmp_path / "results.nc")
         model.save_results(path)
 
         # Load and resume for more iterations
         loaded = SIMPL(speed_prior=0.2, use_gpu=False)
         loaded.load(path)
-        loaded.fit(Y=Y, Xb=Xb, time=time, n_iterations=2, resume=True)
+        loaded.fit(Y=Y, Xb=Xb, time=time, max_iterations=2, resume=True)
 
         assert loaded.iteration_ == 3  # 1 original + 2 resumed
+        # new iterations share the saved spatial grid instead of doubling it (#142)
+        assert loaded.results_.F.shape[1:] == model.results_.F.shape[1:]
+        assert not np.isnan(loaded.results_.F.values).any()
 
 
 class TestSIMPLInterpolateFiringRates:
@@ -462,7 +466,7 @@ class TestSIMPLSeeding:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=0,
+            max_iterations=0,
         )
         return model
 
@@ -515,7 +519,7 @@ class TestSIMPLIterationZeroInFit:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=0,
+            max_iterations=0,
         )
         assert model.iteration_ == 0
         assert "F" in model.results_
@@ -530,7 +534,7 @@ class TestSIMPLAddBaselines:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=0,
+            max_iterations=0,
         )
         return model, N, N_neurons
 
@@ -579,7 +583,7 @@ class TestSIMPLAnalysePlaceFields:
             Y=demo_data["Y"][:N, :5],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=0,
+            max_iterations=0,
             verbose=False,
         )
         model.analyse_place_fields(iterations=-1)
@@ -596,7 +600,8 @@ class TestSIMPLManifoldAlignment:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=1,
+            max_iterations=1,
+            early_stopping=False,  # return iteration 1 (with its alignment), not the best
             align_to_behavior=align_to_behavior,
         )
         return model
@@ -638,7 +643,7 @@ class TestSIMPLManifoldAlignment:
         Y = rng.poisson(rates * 0.02)
 
         model = SIMPL(is_1D_angular=True, bin_size=np.pi / 32, speed_prior=0.1, kernel_bandwidth=0.3)
-        model.fit(Y, Xb, time, n_iterations=1)
+        model.fit(Y, Xb, time, max_iterations=1, early_stopping=False)  # return iteration 1, not the best
         assert "intercept" in model.E_
         assert "coef" not in model.E_
 
@@ -651,7 +656,7 @@ class TestSIMPLCircularEnvironment:
         Xb = ((unwrapped + np.pi) % (2 * np.pi) - np.pi)[:, None]
         model = SIMPL(is_1D_angular=True, kernel_bandwidth=0.3, speckle_block_size_seconds=0.1)
 
-        model.fit(np.zeros((T, 3)), Xb, time, n_iterations=0, verbose=False)
+        model.fit(np.zeros((T, 3)), Xb, time, max_iterations=0, verbose=False)
 
         wrapped_displacement = (np.diff(Xb, axis=0) + np.pi) % (2 * np.pi) - np.pi
         expected = np.mean(np.linalg.norm(wrapped_displacement, axis=1) / np.diff(time))
@@ -663,7 +668,7 @@ class TestSIMPLCircularEnvironment:
         Xb = np.linspace(-1.0, 1.0, T)[:, None]
         Y = np.zeros((T, N_neurons))
         model = SIMPL(is_1D_angular=True, speckle_block_size_seconds=0.1)
-        model.fit(Y, Xb, time, n_iterations=0)
+        model.fit(Y, Xb, time, max_iterations=0)
 
         assert model.bin_size_ == pytest.approx(2 * np.pi / 25)
         assert model.environment_.discrete_env_shape == (25,)
@@ -679,7 +684,7 @@ class TestSIMPLCircularEnvironment:
         model = SIMPL(is_1D_angular=True, bin_size=np.pi / 32, **kwargs)
 
         with pytest.raises(ValueError, match=r"domain is fixed to \[-pi, pi\)"):
-            model.fit(Y, Xb, time, n_iterations=0)
+            model.fit(Y, Xb, time, max_iterations=0)
 
     def test_fixed_environment_limits_reject_padding(self, demo_data):
         model = SIMPL(env_lims=((0.0, 0.0), (1.0, 1.0)), env_pad=0.1)
@@ -689,7 +694,7 @@ class TestSIMPLCircularEnvironment:
                 Y=demo_data["Y"][:200, :5],
                 Xb=demo_data["Xb"][:200],
                 time=demo_data["time"][:200],
-                n_iterations=0,
+                max_iterations=0,
             )
 
 
@@ -702,7 +707,7 @@ class TestSIMPLPredict:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=2,
+            max_iterations=2,
         )
 
         # Predict on a different slice
@@ -720,7 +725,7 @@ class TestSIMPLPredict:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=1,
+            max_iterations=1,
         )
 
         N_pred = 200
@@ -742,7 +747,7 @@ class TestSIMPLPredict:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=1,
+            max_iterations=1,
         )
 
         N_pred = 400
@@ -765,7 +770,7 @@ class TestSIMPLPredict:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=0,
+            max_iterations=0,
         )
         with pytest.raises(ValueError, match="neurons"):
             model.predict(Y=np.zeros((100, N_neurons + 3)))
@@ -780,7 +785,7 @@ class TestSIMPLSaveFullHistory:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=2,
+            max_iterations=2,
         )
         # FX_first_iteration and FX_last_iteration should always be present without iteration dim
         assert "FX_first_iteration" in model.results_
@@ -798,7 +803,7 @@ class TestSIMPLSaveFullHistory:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=2,
+            max_iterations=2,
             save_full_history=True,
         )
         # FX should be present for every iteration (0, 1, 2)
@@ -813,7 +818,7 @@ class TestSIMPLSaveFullHistory:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=1,
+            max_iterations=1,
         )
         assert "logPYXF_maps" not in model.results_
         assert "logPYXF_maps" not in model.E_
@@ -826,7 +831,8 @@ class TestSIMPLSaveFullHistory:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=1,
+            max_iterations=1,
+            early_stopping=False,  # return iteration 1, whose E-step holds the maps
             save_full_history=True,
         )
         assert "logPYXF_maps" in model.results_
@@ -845,7 +851,7 @@ class TestSIMPLSaveFullHistory:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=0,
+            max_iterations=0,
         )
         Y = jnp.array(model.Y_)
         F = model.F_.reshape(model.N_neurons_, -1)
@@ -867,7 +873,8 @@ class TestSIMPLConvenienceAttrs:
             Y=demo_data["Y"][:N, :N_neurons],
             Xb=demo_data["Xb"][:N],
             time=demo_data["time"][:N],
-            n_iterations=2,
+            max_iterations=2,
+            early_stopping=False,  # return the last iteration, not the best
         )
         last_iteration = model.iteration_
         X_from_results = model.results_.X.sel(iteration=last_iteration).values
@@ -900,7 +907,7 @@ class TestSetupDevice:
             Y=demo_data["Y"][:n_samples, :n_neurons],
             Xb=demo_data["Xb"][:n_samples],
             time=demo_data["time"][:n_samples],
-            n_iterations=0,
+            max_iterations=0,
         )
 
         arrays = (

@@ -1029,7 +1029,10 @@ def restore_M_step_state(results: xr.Dataset, iteration: int, n_neurons: int, n_
         m_state[var] = jax.device_put(np.asarray(values), device)
     if "FX" in results:
         m_state["FX"] = jax.device_put(np.asarray(results["FX"].sel(iteration=iteration).values), device)
-    elif "FX_last_iteration" in results:
+    elif "FX_last_iteration" in results and iteration == results.attrs.get(
+        "returned_iteration", last_training_iteration(results)
+    ):
+        # FX_last_iteration holds the returned iteration's FX; other iterations leave FX out (recomputed on demand)
         m_state["FX"] = jax.device_put(np.asarray(results["FX_last_iteration"].values), device)
     return m_state
 

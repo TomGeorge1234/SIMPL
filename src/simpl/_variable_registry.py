@@ -583,7 +583,10 @@ def _build_variable_info_dict(dim: list[str]) -> dict:
     }
 
     # FX_first_iteration and FX_last_iteration: same as FX but for a single iteration (no iteration dim)
-    for suffix, label in [("first_iteration", "first iteration (Xb)"), ("last_iteration", "last iteration")]:
+    for suffix, label in [
+        ("first_iteration", "first iteration (Xb)"),
+        ("last_iteration", 'returned iteration (results_.attrs["returned_iteration"]: the best with early stopping)'),
+    ]:
         variable_info_dict[f"FX_{suffix}"] = {
             **variable_info_dict["FX"],
             "name": variable_info_dict["FX"]["name"] + f" ({suffix})",
