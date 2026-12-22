@@ -626,8 +626,11 @@ class SIMPL:
         )
         device = self._jax_device()
 
-        # Overwrite with saved results
-        self.results_ = results
+        # Overwrite with saved results, on the model's own coordinates: the spatial grid rebuilt from the
+        # saved data can differ in the last bits, and new iterations (outer join) would then double it
+        self.results_ = results.assign_coords(
+            {k: v for k, v in self.coordinates_dict_.items() if k in results.coords and len(v) == results.sizes[k]}
+        )
         self.iteration_ = utils.last_training_iteration(results)
         self.loglikelihoods_ = utils.loglikelihoods_from_results(results)
 

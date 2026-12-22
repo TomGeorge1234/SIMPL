@@ -430,6 +430,9 @@ class TestSIMPLLoad:
         loaded.fit(Y=Y, Xb=Xb, time=time, n_iterations=2, resume=True)
 
         assert loaded.iteration_ == 3  # 1 original + 2 resumed
+        # new iterations share the saved spatial grid instead of doubling it (#142)
+        assert loaded.results_.F.shape[1:] == model.results_.F.shape[1:]
+        assert not np.isnan(loaded.results_.F.values).any()
 
 
 class TestSIMPLInterpolateFiringRates:
