@@ -29,6 +29,29 @@ import xarray as xr
 from simpl import environment, kalman, kde, utils
 from simpl._variable_registry import _build_variable_info_dict, _dict_to_dataset
 
+# Early stopping: stop once two consecutive iterations each improve validation bits per spike by
+# less than this fraction of the improvement since iteration 0.
+EARLY_STOP_REL_GAIN = 0.01
+
+
+def _has_plateaued(bps_val: np.ndarray) -> bool:
+    """Early-stopping rule on the validation bits-per-spike history (iteration 0 first).
+
+    True when each of the last two iterations improved on the best previous score by less than
+    ``EARLY_STOP_REL_GAIN`` of the improvement since iteration 0 (or not at all).
+    """
+    b = np.asarray(bps_val, dtype=float)
+    k = len(b) - 1
+    if k < 2:
+        return False
+
+    def small(j):
+        gain = b[j] - b[:j].max()
+        total = b[: j + 1].max() - b[0]
+        return gain <= 0 or gain < EARLY_STOP_REL_GAIN * total
+
+    return small(k) and small(k - 1)
+
 
 class SIMPL:
     def __init__(
@@ -153,7 +176,7 @@ class SIMPL:
         Examples
         --------
         >>> model = SIMPL(speed_prior=0.4, kernel_bandwidth=0.02, bin_size=0.02)
-        >>> model.fit(Y, Xb, time, n_iterations=5)
+        >>> model.fit(Y, Xb, time, max_iterations=5)
         >>> print(model.X_.shape)  # decoded latent positions
         >>> print(model.F_.shape)  # fitted receptive fields
         """
@@ -188,13 +211,14 @@ class SIMPL:
         Y: np.ndarray,
         Xb: np.ndarray,
         time: np.ndarray | None,
-        n_iterations: int = 5,
+        max_iterations: int = 30,
         trial_boundaries: np.ndarray | None = None,
         align_to_behavior: bool = True,
         resume: bool = False,
         save_full_history: bool = False,
         early_stopping: bool = True,
         verbose: bool = True,
+        n_iterations: int | None = None,
     ) -> "SIMPL":
         """Fit the SIMPL model to data.
 
@@ -205,13 +229,20 @@ class SIMPL:
         2. **Iteration 0** — runs the M-step only on the behavioral trajectory ``Xb`` to produce
            the initial receptive fields. Prints a data summary and spatial information
            diagnostics (if ``verbose=True``).
-        3. **Iterations 1..n_iterations** — alternates E-step (Kalman decoding using current receptive
-           fields) and M-step (KDE re-fitting of receptive fields from updated trajectory).
+        3. **Iterations 1..max_iterations** — alternates E-step (Kalman decoding using current
+           receptive fields) and M-step (KDE re-fitting of receptive fields from updated
+           trajectory), stopping early once the validation score has plateaued (see
+           ``early_stopping``).
 
         After fitting, results are available via:
 
-        - ``self.X_`` — the final decoded latent positions, shape (T, D).
-        - ``self.F_`` — the final receptive fields, shape (N_neurons, *env_dims).
+        - ``self.X_`` — the decoded latent positions of the returned iteration (the best one
+          when ``early_stopping=True``, otherwise the last), shape (T, D).
+        - ``self.F_`` — the receptive fields of the returned iteration, shape
+          (N_neurons, *env_dims).
+        - ``self.best_iteration_`` — the iteration with the highest validation bits per spike;
+          ``self.iteration_`` is the last iteration run. ``results_.attrs["returned_iteration"]``
+          records which iteration ``X_`` and ``F_`` come from.
         - ``self.results_`` — full ``xarray.Dataset`` with all iterations, metrics, and
           intermediates (receptive fields, trajectories, log-likelihoods, spatial information,
           etc.).
@@ -235,9 +266,10 @@ class SIMPL:
             None, the data are treated as non-temporal: SIMPL uses ``np.arange(T)`` as a
             placeholder coordinate and disables Kalman smoothing regardless of
             ``speed_prior``.
-        n_iterations : int, optional
-            Number of EM iterations to train after iteration 0. Set to 0 to run only the initial
-            M-step (useful for manual iteration control via ``_fit_iteration()``). By default 5.
+        max_iterations : int, optional
+            Maximum number of EM iterations to train after iteration 0 (exactly this many when
+            ``early_stopping=False``). Set to 0 to run only the initial M-step (useful for manual
+            iteration control via ``_fit_iteration()``). By default 30.
         trial_boundaries : np.ndarray or None, optional
             Array of indices where new trials start, e.g. ``[0, 1000, 2000]``. The first
             element must be 0. The Kalman filter runs independently within each trial to
@@ -247,9 +279,10 @@ class SIMPL:
             If True, linearly align (affine transformation) decoded latent positions to the behavioral
             coordinate system after each iterations E-step. By default True.
         resume : bool, optional
-            If True, continue training from the current state without re-initialising. The
-            ``Y``, ``Xb``, and ``time`` arguments are ignored when resuming — training
-            continues on the original data. Useful when the model has not yet converged.
+            If True, continue training without re-initialising, from the last iteration run (not
+            from the returned best iteration), keeping the best score so far. The ``Y``, ``Xb``,
+            and ``time`` arguments are ignored when resuming — training continues on the original
+            data. With ``early_stopping=True`` a resumed fit runs at least two iterations.
             By default False.
         save_full_history : bool, optional
             Controls storage of large per-timestep arrays. When False
@@ -259,11 +292,17 @@ class SIMPL:
             Metrics, receptive fields, decoded trajectories, and Kalman outputs are
             unaffected and stored for every iteration regardless. By default False.
         early_stopping : bool, optional
-            If True, training stops early when the validation log-likelihood has not improved
-            for 3 consecutive iterations. By default True.
+            If True, training stops once two consecutive iterations each improve validation bits
+            per spike by less than 1% of the improvement since iteration 0, and the best
+            iteration (highest validation bits per spike, iteration 0 included) is returned.
+            If False, exactly ``max_iterations`` iterations are run and the last is
+            returned. By default True.
         verbose : bool or None, optional
             Override the instance-level ``verbose`` setting for this call. If None, uses the
             value set at ``__init__``. By default None.
+        n_iterations : int or None, optional
+            Deprecated alias of ``max_iterations``. To reproduce the old behaviour of running
+            exactly N iterations, use ``max_iterations=N, early_stopping=False``.
 
         Returns
         -------
@@ -281,21 +320,35 @@ class SIMPL:
         Examples
         --------
         >>> model = SIMPL(speed_prior=0.4)
-        >>> model.fit(Y, Xb, time, n_iterations=5)
+        >>> model.fit(Y, Xb, time)  # up to 30 iterations, stopping early; returns the best
         >>> print(model.results_)  # xarray Dataset with all iterations
+
+        Run exactly 5 iterations and keep the last (the paper's protocol):
+
+        >>> model.fit(Y, Xb, time, max_iterations=5, early_stopping=False)
 
         Resume training for more iterations:
 
-        >>> model.fit(Y, Xb, time, n_iterations=3, resume=True)
+        >>> model.fit(Y, Xb, time, max_iterations=3, resume=True)
         """
+        if n_iterations is not None:
+            warnings.warn(
+                "n_iterations is deprecated and will be removed in a future release; use max_iterations "
+                "(with early_stopping=False to run exactly that many iterations).",
+                FutureWarning,
+                stacklevel=2,
+            )
+            max_iterations = n_iterations
         self.save_full_history_ = save_full_history
 
         if resume:
             if not self.is_fitted_:
                 raise RuntimeError("Cannot resume: model has not been fitted yet. Call fit() first.")
-            self._fit_N_iterations(n_iterations, early_stopping=early_stopping, verbose=verbose)
+            if max_iterations > 0 and self.results_.attrs.get("returned_iteration", self.iteration_) != self.iteration_:
+                self._restore_iteration(self.iteration_)  # continue from the last iteration run
+            self._fit_N_iterations(max_iterations, early_stopping=early_stopping, verbose=verbose)
             self.results_["FX_last_iteration"] = _dict_to_dataset(
-                {"FX_last_iteration": self.M_["FX"]}, self.variable_info_dict_, self.coordinates_dict_
+                {"FX_last_iteration": self._returned_FX()}, self.variable_info_dict_, self.coordinates_dict_
             )["FX_last_iteration"]
             self.X_ = self.E_["X"]
             self.F_ = self.M_["F"].reshape(self.N_neurons_, *self.xF_shape_)
@@ -306,22 +359,16 @@ class SIMPL:
         # ── Run iteration 0 (M-step on behavioral trajectory) ──
         self._run_iteration_zero(verbose)
 
-        # ── Train for n_iterations ──
-        self._fit_N_iterations(n_iterations, early_stopping=early_stopping, verbose=verbose)
+        # ── Train for up to max_iterations ──
+        self._fit_N_iterations(max_iterations, early_stopping=early_stopping, verbose=verbose)
 
         # ── Attach FX_first_iteration and FX_last_iteration (always, without iteration dim) ──
         self.results_["FX_first_iteration"] = _dict_to_dataset(
             {"FX_first_iteration": self.FX_first_iteration_}, self.variable_info_dict_, self.coordinates_dict_
         )["FX_first_iteration"]
         self.results_["FX_last_iteration"] = _dict_to_dataset(
-            {"FX_last_iteration": self.M_["FX"]}, self.variable_info_dict_, self.coordinates_dict_
+            {"FX_last_iteration": self._returned_FX()}, self.variable_info_dict_, self.coordinates_dict_
         )["FX_last_iteration"]
-
-        # ── Attach logPYXF_maps for the final iteration only (too large to store per iteration) ──
-        if self.save_full_history_:
-            self.results_["logPYXF_maps"] = _dict_to_dataset(
-                {"logPYXF_maps": self.E_["logPYXF_maps"]}, self.variable_info_dict_, self.coordinates_dict_
-            )["logPYXF_maps"]
 
         # ── Set convenience attributes ──
         self.X_ = self.E_["X"]
@@ -383,7 +430,7 @@ class SIMPL:
         Examples
         --------
         >>> model = SIMPL(speed_prior=0.4)
-        >>> model.fit(Y_train, Xb_train, time_train, n_iterations=5)
+        >>> model.fit(Y_train, Xb_train, time_train, max_iterations=5)
         >>> X_decoded = model.predict(Y_test)
         >>> sigma = model.prediction_results_["sigma_s"]  # smoothed covariances
         """
@@ -452,7 +499,7 @@ class SIMPL:
         Examples
         --------
         >>> model = SIMPL(speed_prior=0.4)
-        >>> model.fit(Y, Xb, time, n_iterations=5)
+        >>> model.fit(Y, Xb, time, max_iterations=5)
         >>> model.analyse_place_fields()
         >>> print(model.results_["place_field_count"])
         """
@@ -540,12 +587,12 @@ class SIMPL:
 
         >>> model = SIMPL()
         >>> model.add_baselines(Xt=Xt, Ft=Ft, Ft_coords_dict={"x": xbins, "y": ybins})
-        >>> model.fit(Y, Xb, time, n_iterations=5)
+        >>> model.fit(Y, Xb, time, max_iterations=5)
         >>> print(model.results_.X_R2)  # R² vs ground truth, per iteration
 
         Or call after fit (baseline iterations computed immediately):
 
-        >>> model.fit(Y, Xb, time, n_iterations=5)
+        >>> model.fit(Y, Xb, time, max_iterations=5)
         >>> model.add_baselines(Xt=Xt)
         """
         # Store raw arrays (processed later in _apply_baselines_to_results)
@@ -578,7 +625,7 @@ class SIMPL:
 
         This method reads a netCDF file written by ``save_results()`` and uses the
         saved ``Y``, ``Xb``, and ``time`` arrays to set up the model internally
-        (equivalent to calling ``fit(..., n_iterations=0)``), then restores the
+        (equivalent to calling ``fit(..., max_iterations=0)``), then restores the
         fitted fields, decoded trajectory, and E/M step state from the saved
         iterations. After loading, the model can be used for plotting, prediction,
         or resumed training via ``fit(..., resume=True)``.
@@ -611,7 +658,7 @@ class SIMPL:
         >>> # Use the exact same constructor arguments as the original training run
         >>> model = SIMPL(speed_prior=0.4, kernel_bandwidth=0.025, bin_size=0.02)
         >>> model.load("results.nc")
-        >>> model.fit(Y, Xb, time, n_iterations=5, resume=True)
+        >>> model.fit(Y, Xb, time, max_iterations=5, resume=True)
         """
         results = utils.load_results(os.fspath(path))
 
@@ -621,7 +668,7 @@ class SIMPL:
             Y=results["Y"].values,
             Xb=results["Xb"].values,
             time=np.asarray(results.coords["time"].values, dtype=float) if saved_is_temporal else None,
-            n_iterations=0,
+            max_iterations=0,
             trial_boundaries=np.atleast_1d(np.asarray(results.attrs.get("trial_boundaries", [0]), dtype=int)),
         )
         device = self._jax_device()
@@ -634,22 +681,19 @@ class SIMPL:
         self.iteration_ = utils.last_training_iteration(results)
         self.loglikelihoods_ = utils.loglikelihoods_from_results(results)
 
-        # Restore final F and X
-        iteration = self.iteration_
-        F_reshaped = jax.device_put(np.asarray(results["F"].sel(iteration=iteration).values), device)
-        self.F_ = jax.device_put(F_reshaped.reshape(self.N_neurons_, *self.xF_shape_), device)
-        self.X_ = jax.device_put(np.asarray(results["X"].sel(iteration=iteration).values), device)
-        self.lastF_ = jax.device_put(F_reshaped.reshape(self.N_neurons_, -1), device)
-        self.lastX_ = self.X_
-
-        # Restore E/M state for resume
-        self.E_ = utils.restore_E_step_state(results, iteration, device, self.T_, self.D_)
-        self.M_ = utils.restore_M_step_state(results, iteration, self.N_neurons_, self.N_bins_, device)
+        # Restore the returned iteration (X_, F_); resume restores the last one
+        self.best_iteration_ = self._best_iteration_from_history()
+        returned = int(results.attrs.get("returned_iteration", self.iteration_))
+        self._restore_iteration(returned)
+        self.results_.attrs["returned_iteration"] = returned
 
         if "FX_first_iteration" in results:
             self.FX_first_iteration_ = jax.device_put(np.asarray(results["FX_first_iteration"].values), device)
 
-        print(f"Loaded results from {path} (iteration {iteration}). Use fit(..., resume=True) to continue training.")
+        print(
+            f"Loaded results from {path} (last iteration {self.iteration_}, returned iteration {returned}). "
+            "Use fit(..., resume=True) to continue training."
+        )
         return self
 
     # ──────────────────────────────────────────────────────────────────────────
@@ -1085,7 +1129,7 @@ class SIMPL:
         ``self.X_`` and ``self.F_`` are updated after each call.
 
         Must be called after ``fit()`` has been called at least once (at minimum with
-        ``n_iterations=0`` to set up all internal state).
+        ``max_iterations=0`` to set up all internal state).
 
         Raises
         ------
@@ -1171,12 +1215,15 @@ class SIMPL:
         self.results_ = xr.concat([self.results_, results], dim="iteration", data_vars="minimal", join="outer")
 
     def _fit_N_iterations(self, N: int, early_stopping: bool = True, verbose: bool = True) -> None:
-        """Train for N iterations with KeyboardInterrupt and early stopping support."""
+        """Train for up to N iterations, then return the best (early stopping) or the last iteration.
+
+        With ``early_stopping`` the loop stops once ``_has_plateaued`` holds for the history, and
+        at least two iterations have run in this call. Afterwards, with ``early_stopping``, the
+        best iteration is restored from ``results_`` (``resume`` restores the last one).
+        """
         if N <= 0:
             return
-        patience = 3
-        best_val_ll = -np.inf
-        iterations_without_improvement = 0
+        start = self.iteration_
         early_stopped = False
 
         if verbose:
@@ -1192,18 +1239,13 @@ class SIMPL:
                 self._verbose_iter = None
                 if verbose:
                     self._print_row()
-                if early_stopping:
-                    val_ll = float(self.loglikelihoods_.logPYXF_val.sel(iteration=self.iteration_).values)
-                    if val_ll > best_val_ll:
-                        best_val_ll = val_ll
-                        iterations_without_improvement = 0
-                    else:
-                        iterations_without_improvement += 1
-                        if iterations_without_improvement >= patience:
-                            early_stopped = True
-                            break
+                if early_stopping and self.iteration_ - start >= 2 and self._plateaued():
+                    early_stopped = True
+                    break
             except KeyboardInterrupt:
-                self.iteration_ -= 1
+                # Roll back to the last completed iteration: E_ and M_ may be partly updated
+                self.iteration_ = utils.last_training_iteration(self.results_)
+                self._restore_iteration(self.iteration_)
                 last_msg = getattr(self, "_last_substatus", "")
                 self._verbose_iter = None
                 if verbose:
@@ -1212,11 +1254,62 @@ class SIMPL:
                     self._print_status(next_iter, status)
                     print(flush=True)
                 break
+
+        # logPYXF_maps are too large to store per iteration: keep those of the last iteration run
+        if self.save_full_history_ and "logPYXF_maps" in self.E_:
+            self.results_["logPYXF_maps"] = _dict_to_dataset(
+                {"logPYXF_maps": self.E_["logPYXF_maps"]}, self.variable_info_dict_, self.coordinates_dict_
+            )["logPYXF_maps"]
+
+        self.best_iteration_ = self._best_iteration_from_history()
+        returned = self.best_iteration_ if early_stopping else self.iteration_
+        if returned != self.iteration_:
+            self._restore_iteration(returned)
+        self.results_.attrs["returned_iteration"] = returned
         if verbose:
             if early_stopped:
                 self._print_row(" · early stop")
+            if returned != self.iteration_:
+                print(f"  returning best iteration {returned}")
             self._print_summary()
             print(f"{'━' * self._TABLE_WIDTH}")
+
+    def _bps_val_history(self) -> np.ndarray:
+        """Validation bits per spike for training iterations 0..iteration_ (baselines excluded)."""
+        bps = self.loglikelihoods_.bits_per_spike_val
+        iterations = np.asarray(bps.iteration.values)
+        keep = (iterations >= 0) & (iterations <= self.iteration_)
+        order = np.argsort(iterations[keep])
+        return np.asarray(bps.values, dtype=float)[keep][order]
+
+    def _plateaued(self) -> bool:
+        """Apply the early-stopping rule to the history so far."""
+        return _has_plateaued(self._bps_val_history())
+
+    def _best_iteration_from_history(self) -> int:
+        """The training iteration with the highest validation bits per spike (earliest on ties)."""
+        return int(np.nanargmax(self._bps_val_history()))
+
+    def _restore_iteration(self, iteration: int) -> None:
+        """Make ``iteration`` the model's current state, rebuilt from ``results_``.
+
+        Sets the outputs (``X_``, ``F_``), the inputs to the next iteration (``E_``, ``M_``,
+        ``lastX_``, ``lastF_``). ``M_`` is left without ``FX``, which ``_returned_FX`` recomputes
+        when needed.
+        """
+        device = self._jax_device()
+        self.E_ = utils.restore_E_step_state(self.results_, iteration, device, self.T_, self.D_)
+        self.M_ = utils.restore_M_step_state(self.results_, iteration, self.N_neurons_, self.N_bins_, device)
+        self.M_.pop("FX", None)
+        self.X_ = self.lastX_ = self.E_["X"]
+        self.lastF_ = self.M_["F"]
+        self.F_ = self.lastF_.reshape(self.N_neurons_, *self.xF_shape_)
+
+    def _returned_FX(self) -> jax.Array:
+        """Expected spike counts of the returned iteration (recomputed if not held in memory)."""
+        if "FX" in self.M_:
+            return self.M_["FX"]
+        return self._interpolate_firing_rates(self.E_["X"], self.M_["F"])
 
     def _run_iteration_zero(self, verbose: bool) -> None:
         """Run iteration 0 (M-step on behavioral trajectory) and print diagnostics."""
@@ -1225,6 +1318,7 @@ class SIMPL:
 
         self._fit_iteration()
         self.FX_first_iteration_ = self.M_["FX"]
+        self.best_iteration_ = 0
 
         if verbose:
             print()  # newline after header
@@ -1618,9 +1712,10 @@ class SIMPL:
         """Print the end-of-fitting summary with percentage changes."""
         try:
             bps_0 = float(self.loglikelihoods_.bits_per_spike_val.sel(iteration=0).values)
-            bps_n = float(self.loglikelihoods_.bits_per_spike_val.sel(iteration=self.iteration_).values)
+            returned = int(self.results_.attrs.get("returned_iteration", self.iteration_))
+            bps_n = float(self.loglikelihoods_.bits_per_spike_val.sel(iteration=returned).values)
             mi_0 = float(self.results_.mutual_information.sel(iteration=0).sum().values)
-            mi_n = float(self.results_.mutual_information.sel(iteration=self.iteration_).sum().values)
+            mi_n = float(self.results_.mutual_information.sel(iteration=returned).sum().values)
             bps_pct = (bps_n - bps_0) / abs(bps_0) * 100 if bps_0 != 0 else 0.0
             mi_pct = (mi_n - mi_0) / abs(mi_0) * 100 if mi_0 != 0 else 0.0
             label = "  Finished. "
