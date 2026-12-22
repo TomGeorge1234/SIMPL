@@ -46,6 +46,9 @@ dev = [
     "mkdocs-material",
     "mkdocstrings[python]",
     "mkdocs-include-markdown-plugin",
+    # pymdown-extensions 12.2 made Highlight() require `md`, which the last
+    # mkdocstrings release for Python 3.10 (1.0.6) does not pass.
+    "pymdown-extensions<12.2; python_version < '3.11'",
 ]
 
 [tool.hatch.version]
