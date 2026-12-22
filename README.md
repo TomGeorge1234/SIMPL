@@ -190,6 +190,13 @@ $$
 
 Smaller `behavior_prior` values enforce decoded trajectory to be closer to the behavior passed into `Xb`; larger values let each time bin follow the spike likelihood more freely (potentially moving far from behavior). Set `behavior_prior=None` to strictly disable behavior tether.
 
+**Learning the priors (`"learn"`)**  
+Either prior, or both, can be set to `"learn"` (temporal data only). From iteration 2, before each E-step, SIMPL re-estimates the learned priors from the previous Kalman smoother posterior and moves none, half or all of the way towards the estimate, whichever decodes the validation spikes best. A learned speed prior starts off; a learned behavior prior starts tight, at 3% of the environment's largest span. The values used at each iteration are stored in `results_.speed_prior` and `results_.behavior_prior`.
+
+```python
+model = SIMPL(speed_prior="learn", behavior_prior="learn")
+```
+
 Once fields are estimated an approximation (see paper) converts Poisson-nonlinear observations to linear observations, allowing these dynamics to be inferred with fast Kalman smoothing.
 
 <!-- docs-model-dynamics-end -->

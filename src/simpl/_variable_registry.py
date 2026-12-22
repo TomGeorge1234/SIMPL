@@ -440,6 +440,18 @@ def _build_variable_info_dict(dim: list[str]) -> dict:
                 r"{N_{\mathrm{spk}} \ln 2}$"
             ),
         },
+        "speed_prior": {
+            "name": "Speed prior",
+            "description": "Speed prior used for this iteration's E-step, learned or fixed (nan = off).",
+            "dims": [],
+            "axis_title": "Speed prior",
+        },
+        "behavior_prior": {
+            "name": "Behavior prior",
+            "description": ("Behavior prior used for this iteration's E-step, learned or fixed (nan = off)."),
+            "dims": [],
+            "axis_title": "Behavior prior",
+        },
         "bits_per_spike_val": {
             "name": "Bits per spike (validation)",
             "description": ("See bits_per_spike, but applied to the validation spikes."),
