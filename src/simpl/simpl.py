@@ -26,19 +26,23 @@ import jax.numpy as jnp
 import numpy as np
 import xarray as xr
 
-from simpl import environment, kalman, kde, utils
+from simpl import environment, kalman, kde, priors, utils
 from simpl._variable_registry import _build_variable_info_dict, _dict_to_dataset
 
 # Early stopping: stop once two consecutive iterations each improve validation bits per spike by
-# less than this fraction of the improvement since iteration 0.
+# less than this fraction of the improvement since iteration 0 ...
 EARLY_STOP_REL_GAIN = 0.01
+# ... and, when priors are learned, the learned priors changed by less than this (in log) over them.
+EARLY_STOP_PRIOR_TOL = 0.02
 
 
-def _has_plateaued(bps_val: np.ndarray) -> bool:
+def _has_plateaued(bps_val: np.ndarray, prior_changes: np.ndarray | None = None) -> bool:
     """Early-stopping rule on the validation bits-per-spike history (iteration 0 first).
 
     True when each of the last two iterations improved on the best previous score by less than
-    ``EARLY_STOP_REL_GAIN`` of the improvement since iteration 0 (or not at all).
+    ``EARLY_STOP_REL_GAIN`` of the improvement since iteration 0 (or not at all) and, if given,
+    ``prior_changes`` (absolute log change of the learned priors going into each iteration,
+    aligned with ``bps_val``) is below ``EARLY_STOP_PRIOR_TOL`` for both of those iterations.
     """
     b = np.asarray(bps_val, dtype=float)
     k = len(b) - 1
@@ -50,7 +54,13 @@ def _has_plateaued(bps_val: np.ndarray) -> bool:
         total = b[: j + 1].max() - b[0]
         return gain <= 0 or gain < EARLY_STOP_REL_GAIN * total
 
-    return small(k) and small(k - 1)
+    if not (small(k) and small(k - 1)):
+        return False
+    if prior_changes is not None:
+        changes = np.asarray(prior_changes, dtype=float)[k - 1 : k + 1]
+        if not np.all(changes < EARLY_STOP_PRIOR_TOL):
+            return False
+    return True
 
 
 class SIMPL:
@@ -58,8 +68,8 @@ class SIMPL:
         self,
         # Model hyperparameters
         kernel_bandwidth: float | Literal["auto"] = "auto",
-        speed_prior: float | Literal["auto"] | None = "auto",
-        behavior_prior: float | None = None,
+        speed_prior: float | Literal["auto", "learn"] | None = "auto",
+        behavior_prior: float | Literal["learn"] | None = None,
         # Environment parameters
         is_1D_angular: bool = False,
         bin_size: float | Literal["auto"] = "auto",
@@ -114,7 +124,7 @@ class SIMPL:
             fields but are noisier; larger values smooth more. ``"auto"`` defaults to the
             multivariate Scott bandwidth estimated from ``Xb``, bounded below by the resolved
             ``bin_size``. By default ``"auto"``.
-        speed_prior : float, "auto", or None, optional
+        speed_prior : float, "auto", "learn", or None, optional
             Prior on agent speed in units of meters per second. This controls the strength of
             the Kalman smoother: a low speed prior constrains the decoded trajectory to be
             smooth, while a high value lets the trajectory follow the spike likelihood more
@@ -126,12 +136,15 @@ class SIMPL:
                 dynamics are expected to evolve faster than measured behavior.
 
             Set to None to disable Kalman smoothing and let the trajectory follow the per-bin
-            maximum-likelihood estimate independently in each time bin. By default ``"auto"``.
-        behavior_prior : float or None, optional
+            maximum-likelihood estimate independently in each time bin.
+
+            ``"learn"`` learns the speed prior from the data (see Learning the priors, below).
+            By default ``"auto"``.
+        behavior_prior : float, "learn", or None, optional
             Prior on how far the latent positions can deviate from the behavioral positions,
             in units of meters. This acts as a soft constraint pulling the decoded trajectory
             towards ``Xb``. None means no prior (the latent is free to move anywhere).
-            By default None.
+            ``"learn"`` learns it from the data (see Learning the priors, below). By default None.
         is_1D_angular : bool, optional
             Whether the latent space is 1D angular/circular (e.g. head direction data in
             radians). If True, angular KDE is used, the Kalman filter wraps its state to
@@ -173,6 +186,25 @@ class SIMPL:
             ``"if_available"`` (default) uses GPU when one is detected, otherwise
             falls back to CPU.
 
+        Learning the priors
+        -------------------
+        Either or both of ``speed_prior`` and ``behavior_prior`` can be ``"learn"``. A learned
+        speed prior starts off (effectively infinite); a learned behavior prior starts tight, at
+        3% of the environment's largest span. Before each E-step from iteration 2 onwards the
+        learned priors are re-estimated from the previous iteration's Kalman smoother posterior by
+        maximising the expected log-likelihood of the latent transitions (in closed form when both
+        are learned, or with the behavior prior off; otherwise by a 1-D search with the other
+        prior held at its value). Time bins whose decode is an outlier under the leave-one-out
+        posterior (chi-squared, 0.999) are left out of this estimate, though not out of decoding.
+        How far to move towards the estimate (none, half or all of the way, in log space) is
+        chosen on held-out spikes: the latent is re-decoded with the current receptive fields
+        for each candidate and the one with the highest validation log-likelihood is kept. The
+        likelihood maps are shared, so each candidate costs one Kalman filter/smoother pass.
+        Per-iteration values are stored in ``results_`` as ``speed_prior`` and
+        ``behavior_prior`` (stored for every fit, learned or fixed), and the final values in
+        ``speed_prior_`` and ``behavior_prior_``.
+        Learning requires temporal data.
+
         Examples
         --------
         >>> model = SIMPL(speed_prior=0.4, kernel_bandwidth=0.02, bin_size=0.02)
@@ -201,6 +233,22 @@ class SIMPL:
 
         # Device
         self._setup_device(use_gpu)
+
+    # Steps (log space) from the current priors towards their re-estimate tried each iteration
+    # when a prior is learned: keep, halfway, all the way.
+    _PRIOR_STEPS = (0.0, 0.5, 1.0)
+
+    @property
+    def _learn_speed_prior(self) -> bool:
+        return isinstance(self.speed_prior, str) and self.speed_prior == "learn"
+
+    @property
+    def _learn_behavior_prior(self) -> bool:
+        return isinstance(self.behavior_prior, str) and self.behavior_prior == "learn"
+
+    @property
+    def _learn_priors(self) -> bool:
+        return self._learn_speed_prior or self._learn_behavior_prior
 
     # ──────────────────────────────────────────────────────────────────────────
     # Public API
@@ -293,9 +341,10 @@ class SIMPL:
             unaffected and stored for every iteration regardless. By default False.
         early_stopping : bool, optional
             If True, training stops once two consecutive iterations each improve validation bits
-            per spike by less than 1% of the improvement since iteration 0, and the best
-            iteration (highest validation bits per spike, iteration 0 included) is returned.
-            If False, exactly ``max_iterations`` iterations are run and the last is
+            per spike by less than 1% of the improvement since iteration 0 (and, when priors are
+            learned, the learned priors changed by less than 2% over those two iterations), and
+            the best iteration (highest validation bits per spike, iteration 0 included) is
+            returned. If False, exactly ``max_iterations`` iterations are run and the last is
             returned. By default True.
         verbose : bool or None, optional
             Override the instance-level ``verbose`` setting for this call. If None, uses the
@@ -681,7 +730,7 @@ class SIMPL:
         self.iteration_ = utils.last_training_iteration(results)
         self.loglikelihoods_ = utils.loglikelihoods_from_results(results)
 
-        # Restore the returned iteration (X_, F_); resume restores the last one
+        # Restore the returned iteration (X_, F_, priors for predict); resume restores the last one
         self.best_iteration_ = self._best_iteration_from_history()
         returned = int(results.attrs.get("returned_iteration", self.iteration_))
         self._restore_iteration(returned)
@@ -935,7 +984,7 @@ class SIMPL:
     # Core algorithm
     # ──────────────────────────────────────────────────────────────────────────
 
-    def _E_step(self, Y: jax.Array, F: jax.Array) -> dict:
+    def _E_step(self, Y: jax.Array, F: jax.Array, observations: tuple | None = None) -> dict:
         """E-step: decode latent positions and align to behavior.
 
         Parameters
@@ -944,6 +993,8 @@ class SIMPL:
             Spike counts.
         F : jnp.ndarray, shape (N_neurons, N_bins)
             Place fields from previous M-step.
+        observations : tuple or None
+            Precomputed ``_observations(Y, F, spike_mask_)`` (see ``_decode``).
 
         Returns
         -------
@@ -956,6 +1007,7 @@ class SIMPL:
             trial_boundaries=self.trial_boundaries_,
             U=self.Xb_,
             mask=self.spike_mask_,
+            observations=observations,
         )
 
         # Manifold alignment (fit-time only)
@@ -1014,6 +1066,7 @@ class SIMPL:
         trial_boundaries: np.ndarray,
         U: jax.Array | None = None,
         mask: jax.Array | None = None,
+        observations: tuple | None = None,
     ) -> dict:
         """Core decoding: likelihood maps -> Gaussian fit -> Kalman filter/smooth.
 
@@ -1033,6 +1086,9 @@ class SIMPL:
             Control inputs (Xb at fit-time, None/zeros at predict-time).
         mask : jnp.ndarray or None, shape (T, N_neurons)
             Boolean mask (True = use for likelihood). If None, all spikes are used.
+        observations : tuple or None
+            ``_observations(Y, F, mask)``, if already computed. They do not depend on the
+            dynamics priors, so decodes that differ only in the priors can share them.
 
         Returns
         -------
@@ -1050,16 +1106,7 @@ class SIMPL:
         _, trial_slices, is_boundary, is_trial_end = self._validate_trial_boundaries(trial_boundaries, T, device)
         store_log_maps = getattr(self, "save_full_history_", False)
 
-        # Likelihood maps and Gaussian observation fits (batched internally)
-        self._substatus("decode···  likelihood")
-        obs = kde.decode_observations(
-            self.xF_,
-            Y,
-            F,
-            mask,
-            return_log_maps=store_log_maps,
-            is_1D_angular=self.is_1D_angular,
-        )
+        obs = self._observations(Y, F, mask) if observations is None else observations
         if store_log_maps:
             mu_l, mode_l, sigma_l, no_spikes, logPYXF_maps = obs
         else:
@@ -1116,6 +1163,22 @@ class SIMPL:
 
         return E
 
+    def _observations(self, Y: jax.Array, F: jax.Array, mask: jax.Array) -> tuple:
+        """Likelihood maps and their Gaussian fits (batched internally), the input to ``_decode``.
+
+        Returns ``(mu_l, mode_l, sigma_l, no_spikes)``, plus ``logPYXF_maps`` when
+        ``save_full_history_``.
+        """
+        self._substatus("decode···  likelihood")
+        return kde.decode_observations(
+            self.xF_,
+            Y,
+            F,
+            mask,
+            return_log_maps=getattr(self, "save_full_history_", False),
+            is_1D_angular=self.is_1D_angular,
+        )
+
     # ──────────────────────────────────────────────────────────────────────────
     # Training loop
     # ──────────────────────────────────────────────────────────────────────────
@@ -1139,8 +1202,8 @@ class SIMPL:
         self._fit_iteration_E_step()
         self._fit_iteration_M_step()
 
-    def _fit_iteration_E_step(self) -> None:
-        """Increment iteration counter and run the E-step."""
+    def _fit_iteration_E_step(self, E: dict | None = None) -> None:
+        """Increment iteration counter and run the E-step (or adopt a precomputed one, ``E``)."""
         if not hasattr(self, "Y_"):
             raise RuntimeError("Model has not been fitted yet. Call fit() first.")
 
@@ -1148,6 +1211,8 @@ class SIMPL:
 
         if self.iteration_ == 0:
             self.E_ = {"X": self.Xb_}
+        elif E is not None:
+            self.E_ = E
         else:
             assert self.lastF_ is not None
             self.E_ = self._E_step(Y=self.Y_, F=self.lastF_)
@@ -1206,6 +1271,11 @@ class SIMPL:
             PX=self.M_["PX"],
         )
         iteration_data = {**self.M_, **self.E_, **evals, **ll_data}
+        # dynamics priors used for this iteration's E-step (nan = off), learned or fixed
+        iteration_data.update(
+            speed_prior=np.float64(np.nan if self.speed_prior_ is None else self.speed_prior_),
+            behavior_prior=np.float64(np.nan if self.behavior_prior_ is None else self.behavior_prior_),
+        )
         if not self.save_full_history_:
             iteration_data.pop("FX", None)
         iteration_data.pop("logPYXF_maps", None)
@@ -1234,7 +1304,8 @@ class SIMPL:
             try:
                 next_iter = self.iteration_ + 1
                 self._verbose_iter = next_iter if verbose else None
-                self._fit_iteration_E_step()
+                E = self._update_priors() if self._learn_priors else None
+                self._fit_iteration_E_step(E)
                 self._fit_iteration_M_step()
                 self._verbose_iter = None
                 if verbose:
@@ -1243,7 +1314,8 @@ class SIMPL:
                     early_stopped = True
                     break
             except KeyboardInterrupt:
-                # Roll back to the last completed iteration: E_ and M_ may be partly updated
+                # Roll back to the last completed iteration: E_, M_ and the priors (the prior
+                # search changes them while it tries candidates) may be partly updated.
                 self.iteration_ = utils.last_training_iteration(self.results_)
                 self._restore_iteration(self.iteration_)
                 last_msg = getattr(self, "_last_substatus", "")
@@ -1284,7 +1356,20 @@ class SIMPL:
 
     def _plateaued(self) -> bool:
         """Apply the early-stopping rule to the history so far."""
-        return _has_plateaued(self._bps_val_history())
+        changes = None
+        if self._learn_priors and "speed_prior" in self.results_.data_vars:
+            iterations = np.arange(self.iteration_ + 1)
+            logs = []
+            for name, learned in (
+                ("speed_prior", self._learn_speed_prior),
+                ("behavior_prior", self._learn_behavior_prior),
+            ):
+                if learned:
+                    logs.append(np.log(np.asarray(self.results_[name].sel(iteration=iterations).values, dtype=float)))
+            moves = np.max(np.abs(np.diff(np.stack(logs), axis=1)), axis=0)  # change going into iterations 1..k
+            changes = np.concatenate([[np.inf], moves])
+            changes[1] = np.inf  # iteration 1 has no update: not evidence of settled priors
+        return _has_plateaued(self._bps_val_history(), changes)
 
     def _best_iteration_from_history(self) -> int:
         """The training iteration with the highest validation bits per spike (earliest on ties)."""
@@ -1294,8 +1379,8 @@ class SIMPL:
         """Make ``iteration`` the model's current state, rebuilt from ``results_``.
 
         Sets the outputs (``X_``, ``F_``), the inputs to the next iteration (``E_``, ``M_``,
-        ``lastX_``, ``lastF_``). ``M_`` is left without ``FX``, which ``_returned_FX`` recomputes
-        when needed.
+        ``lastX_``, ``lastF_``) and, when learned, the dynamics priors and Kalman filter. ``M_``
+        is left without ``FX``, which ``_returned_FX`` recomputes when needed.
         """
         device = self._jax_device()
         self.E_ = utils.restore_E_step_state(self.results_, iteration, device, self.T_, self.D_)
@@ -1304,12 +1389,82 @@ class SIMPL:
         self.X_ = self.lastX_ = self.E_["X"]
         self.lastF_ = self.M_["F"]
         self.F_ = self.lastF_.reshape(self.N_neurons_, *self.xF_shape_)
+        if self._learn_priors:
+            speed, behavior = (
+                float(self.results_[v].sel(iteration=iteration)) for v in ("speed_prior", "behavior_prior")
+            )
+            self.speed_prior_ = None if np.isnan(speed) else speed
+            self.behavior_prior_ = None if np.isnan(behavior) else behavior
+            self._init_kalman_filter()
 
     def _returned_FX(self) -> jax.Array:
         """Expected spike counts of the returned iteration (recomputed if not held in memory)."""
         if "FX" in self.M_:
             return self.M_["FX"]
         return self._interpolate_firing_rates(self.E_["X"], self.M_["F"])
+
+    def _update_priors(self) -> dict | None:
+        """Re-estimate the dynamics priors before the next E-step and choose the step size.
+
+        Uses the previous E-step's smoother posterior (obtained under the current priors) to
+        propose new priors, then, for each step in ``_PRIOR_STEPS``, decodes the latent with the
+        current receptive fields ``lastF_`` and scores the validation spikes. The best
+        candidate's priors are kept and its decode is returned to be used as this iteration's
+        E-step. Returns None (ordinary iteration) when no smoother posterior is available yet.
+        """
+        E = getattr(self, "E_", None)
+        if self.iteration_ < 1 or E is None or any(k not in E for k in ("mu_s", "sigma_s", "sigma_f", "mode_l")):
+            return None
+
+        # Computed once: the likelihoods do not depend on the priors, so all candidates share them
+        observations = self._observations(self.Y_, self.lastF_, self.spike_mask_)
+        self._substatus("priors···  estimate")
+        speed_sigma = self.speed_prior_effective_ * self.dt_
+        behavior_sigma = self.behavior_prior_ if self.behavior_prior_ is not None else priors.BEHAVIOR_OFF_SIGMA
+        outliers = priors.outlier_bins(
+            mode_l=E["mode_l"],
+            sigma_l=E["sigma_l"],
+            no_spikes=observations[3],  # depends on the spikes and mask only, so also holds for E
+            mu_s=E["mu_s"],
+            sigma_s=E["sigma_s"],
+            is_1D_angular=self.is_1D_angular,
+        )
+        pairs = priors.valid_pairs(self.T_, np.asarray(jax.device_get(self.trial_boundaries_)))
+        pairs &= ~(outliers[:-1] | outliers[1:])
+        stats = priors.sufficient_statistics(
+            mu_s=E["mu_s"],
+            sigma_s=E["sigma_s"],
+            sigma_f=E["sigma_f"],
+            U=np.asarray(jax.device_get(self.Xb_)),
+            speed_sigma=speed_sigma,
+            behavior_sigma=behavior_sigma,
+            pairs=pairs,
+            is_1D_angular=self.is_1D_angular,
+        )
+        speed_target, behavior_target = priors.maximise(
+            stats,
+            speed_sigma=None if self._learn_speed_prior else speed_sigma,
+            behavior_sigma=None if self._learn_behavior_prior else behavior_sigma,
+        )
+
+        best = None
+        for step in self._PRIOR_STEPS:
+            self._substatus(f"priors···  step {step:g}")
+            if self._learn_speed_prior:
+                self.speed_prior_ = priors.step_towards(speed_sigma, speed_target, step) / self.dt_
+            if self._learn_behavior_prior:
+                self.behavior_prior_ = priors.step_towards(behavior_sigma, behavior_target, step)
+            self._init_kalman_filter()
+            E_candidate = self._E_step(Y=self.Y_, F=self.lastF_, observations=observations)
+            # mu_s lives in the frame lastF_ was fitted in, so score it before alignment
+            FX = self._interpolate_firing_rates(E_candidate["mu_s"], self.lastF_)
+            score = float(kde.get_ll_and_bps_splits(self.Y_, FX, self.spike_mask_)["logPYXF_val"])
+            if best is None or score > best[0]:  # ties keep the smaller (earlier) step
+                best = (score, self.speed_prior_, self.behavior_prior_, E_candidate)
+
+        _, self.speed_prior_, self.behavior_prior_, E_best = best
+        self._init_kalman_filter()
+        return E_best
 
     def _run_iteration_zero(self, verbose: bool) -> None:
         """Run iteration 0 (M-step on behavioral trajectory) and print diagnostics."""
@@ -1523,10 +1678,16 @@ class SIMPL:
                 f"validation observations remain available (got block_size={self.block_size_} bins for T={self.T_})"
             )
 
-        if isinstance(self.speed_prior, str) and self.speed_prior != "auto":
-            raise ValueError("speed_prior must be 'auto', None, or a positive finite number")
+        if isinstance(self.speed_prior, str) and self.speed_prior not in ("auto", "learn"):
+            raise ValueError("speed_prior must be 'auto', 'learn', None, or a positive finite number")
+        if isinstance(self.behavior_prior, str) and self.behavior_prior != "learn":
+            raise ValueError("behavior_prior must be 'learn', None, or a positive finite number")
+        if self._learn_priors and not self.is_temporal_:
+            raise ValueError("learning the priors ('learn') requires temporal data (time is not None)")
         if not self.is_temporal_:
             self.speed_prior_ = None
+        elif self._learn_speed_prior:
+            self.speed_prior_ = priors.SPEED_OFF  # start with the speed prior off
         elif self.speed_prior == "auto":
             behavior = np.asarray(jax.device_get(self.Xb_))
             displacement = np.diff(behavior, axis=0)
@@ -1540,7 +1701,16 @@ class SIMPL:
         if self.speed_prior_ is not None and (
             not np.isscalar(self.speed_prior_) or not np.isfinite(self.speed_prior_) or self.speed_prior_ <= 0
         ):
-            raise ValueError("speed_prior must be 'auto', None, or a positive finite number")
+            raise ValueError("speed_prior must be 'auto', 'learn', None, or a positive finite number")
+        if self._learn_behavior_prior:  # start tight: 3% of the environment's largest span
+            lims = np.asarray(self.environment_.lims, dtype=float)
+            self.behavior_prior_ = priors.BEHAVIOR_START_FRACTION * float(np.max(lims[1] - lims[0]))
+        else:
+            self.behavior_prior_ = self.behavior_prior
+        if self.behavior_prior_ is not None and (
+            not np.isscalar(self.behavior_prior_) or not np.isfinite(self.behavior_prior_) or self.behavior_prior_ <= 0
+        ):
+            raise ValueError("behavior_prior must be None or a positive finite number")
         self._init_kalman_filter()
 
         if spike_mask is not None:
@@ -1591,7 +1761,7 @@ class SIMPL:
         self.speed_prior_effective_ = speed_prior_effective
         speed_sigma = speed_prior_effective * self.dt_
 
-        behavior_sigma = self.behavior_prior if self.behavior_prior is not None else 1e6
+        behavior_sigma = self.behavior_prior_ if self.behavior_prior_ is not None else priors.BEHAVIOR_OFF_SIGMA
         lam = behavior_sigma**2 / (speed_sigma**2 + behavior_sigma**2)
         sigma_eff_square = speed_sigma**2 * behavior_sigma**2 / (speed_sigma**2 + behavior_sigma**2)
 
@@ -1693,14 +1863,14 @@ class SIMPL:
 
         def _parameter(name, requested, effective):
             value = "None" if effective is None else f"{effective:.3f}"
-            suffix = " (auto)" if requested == "auto" else ""
+            suffix = f" ({requested})" if requested in ("auto", "learn") else ""
             return f"{name}={value}{suffix}"
 
         line2.append(_parameter("bin_size", self.bin_size, self.bin_size_))
         line3 = [
             _parameter("kernel_bandwidth", self.kernel_bandwidth, self.kernel_bandwidth_),
             _parameter("speed_prior", self.speed_prior, self.speed_prior_),
-            _parameter("behavior_prior", self.behavior_prior, self.behavior_prior),
+            _parameter("behavior_prior", self.behavior_prior, self.behavior_prior_),
         ]
         title = f"━━ SIMPL ━━━━━ {self._device_str} "
         print(f"{title}{'━' * (self._TABLE_WIDTH - len(title))}")

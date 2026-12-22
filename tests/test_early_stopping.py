@@ -29,6 +29,11 @@ class TestRule:
     def test_never_improving_stops(self):
         assert _has_plateaued([0.5, 0.4, 0.3])
 
+    def test_moving_priors_keep_it_going(self):
+        b = [0.1, 0.4, 0.6, 0.601, 0.602]
+        assert not _has_plateaued(b, prior_changes=[np.inf, np.inf, 0.5, 0.01, 0.10])
+        assert _has_plateaued(b, prior_changes=[np.inf, np.inf, 0.5, 0.01, 0.01])
+
 
 @pytest.fixture(scope="module")
 def data(demo_data):
