@@ -269,6 +269,24 @@ def poisson_log_likelihood_maps(
     )
 
 
+@jax.jit
+def _batch_sums(Y_b, FX_b, mask_b):
+    """Per-batch partial sums for both splits (suffix 0 = train, 1 = val) for ``get_ll_and_bps_splits``.
+
+    Defined at module level so the compiled function is cached across calls (a jit defined
+    inside the caller is a new function each call and recompiles every time).
+    """
+    log_fact = _log_factorial_gamma(Y_b)
+    ll = poisson_log_likelihood(Y_b, FX_b)  # model per-bin log-likelihood
+    out = {}
+    for s, m in (("0", mask_b), ("1", ~mask_b)):
+        out[f"ll{s}"] = (ll * m).sum()  # scalar model log-likelihood
+        out[f"spikes{s}"] = (Y_b * m).sum(axis=0)  # (N,) spike sum per neuron
+        out[f"bins{s}"] = m.sum(axis=0)  # (N,) bin count per neuron
+        out[f"logfact{s}"] = (log_fact * m).sum(axis=0)  # (N,) Σ log Y! per neuron
+    return out
+
+
 def get_ll_and_bps_splits(
     Y: jax.Array,
     FX: jax.Array,
@@ -308,19 +326,6 @@ def get_ll_and_bps_splits(
 
         batch_size = max(256, MAX_BATCH_ELEMENTS // max(N, 1))
     batch_size = min(batch_size, T)
-
-    @jax.jit
-    def _batch_sums(Y_b, FX_b, mask_b):
-        """Per-batch partial sums for both splits (suffix 0 = train, 1 = val)."""
-        log_fact = _log_factorial_gamma(Y_b)
-        ll = poisson_log_likelihood(Y_b, FX_b)  # model per-bin log-likelihood
-        out = {}
-        for s, m in (("0", mask_b), ("1", ~mask_b)):
-            out[f"ll{s}"] = (ll * m).sum()  # scalar model log-likelihood
-            out[f"spikes{s}"] = (Y_b * m).sum(axis=0)  # (N,) spike sum per neuron
-            out[f"bins{s}"] = m.sum(axis=0)  # (N,) bin count per neuron
-            out[f"logfact{s}"] = (log_fact * m).sum(axis=0)  # (N,) Σ log Y! per neuron
-        return out
 
     def _sums(start):
         end = min(start + batch_size, T)
