@@ -98,20 +98,22 @@ model.fit(
     Y,  # spike counts
     Xb,  # behavioural initialisation positions
     time,  # timestamps
-    n_iterations=5,
+    max_iterations=5,  # stops earlier once the validation score plateaus (early_stopping=True)
 )
 
 # 4. Access results
-model.X_  # final decoded latent positions, shape (T, D)
-model.F_  # final receptive fields, shape (N_neurons, *env_dims)
+model.X_  # decoded latent positions of the returned (best) iteration, shape (T, D)
+model.F_  # receptive fields of the returned (best) iteration, shape (N_neurons, *env_dims)
 model.results_  # full xarray.Dataset with metrics, likelihoods, and baselines, across iterations.
 
 # 5. Plot results
 model.plot_fitting_summary()  # Shows bits-per-spike metric and spike-latent mutual information.
 
 # (optional) Resume training if not yet converged
-model.fit(Y, Xb, time, n_iterations=5, resume=True)
+model.fit(Y, Xb, time, max_iterations=5, resume=True)
 ```
+
+By default (`early_stopping=True`) `fit()` stops once two consecutive iterations each improve the validation bits per spike by less than 1% of the total improvement since iteration 0, and returns the best iteration; `results_` keeps every iteration, and `results_.attrs["returned_iteration"]` says which one `X_` and `F_` come from. To run exactly N iterations and keep the last, as in the paper, use `fit(..., max_iterations=N, early_stopping=False)`.
 
 ### Prediction
 
@@ -359,7 +361,7 @@ results = load_results("results.nc")
 # (constructor arguments must exactly match the original training run)
 model = SIMPL(speed_prior=0.4, kernel_bandwidth=0.025, bin_size=0.02)
 model.load("results.nc")
-model.fit(Y, Xb, time, n_iterations=5, resume=True)  # pick up where you left off
+model.fit(Y, Xb, time, max_iterations=5, resume=True)  # pick up where you left off
 ```
 <!-- docs-saving-end -->
 
@@ -370,7 +372,7 @@ If you have ground truth positions (and optionally ground truth receptive fields
 
 ```python
 model.add_baselines(Xt=Xt, Ft=Ft, Ft_coords_dict={"y": ybins, "x": xbins})
-model.fit(Y, Xb, time, n_iterations=5)  # baselines computed automatically
+model.fit(Y, Xb, time, max_iterations=5)  # baselines computed automatically
 ```
 <!-- docs-baselines-end -->
 
@@ -403,7 +405,7 @@ model = SIMPL(
     speed_prior=0.1,
     kernel_bandwidth=0.3,
 )
-model.fit(Y, Xb, time, n_iterations=5)  # Xb should be in radians, [-pi, pi)
+model.fit(Y, Xb, time, max_iterations=5)  # Xb should be in radians, [-pi, pi)
 ```
 
 > **Note:** The wrapped Kalman filter assumes a tight posterior (σ ≪ 2π). If posterior uncertainty is large relative to the circular domain, decoding accuracy may degrade.
@@ -416,7 +418,7 @@ When data comes from multiple recording sessions or trials, you don't want the K
 
 ```python
 # Three trials starting at time-bins 0, 5000, and 12000
-model.fit(Y, Xb, time, n_iterations=5, trial_boundaries=[0, 5000, 12000])
+model.fit(Y, Xb, time, max_iterations=5, trial_boundaries=[0, 5000, 12000])
 ```
 
 If your timestamps have gaps (e.g. concatenated sessions), SIMPL will warn you and suggest using `trial_boundaries` to avoid smoothing across the jumps.
